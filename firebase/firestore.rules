@@ -1,0 +1,201 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isAdmin() {
+      return request.auth != null &&
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid));
+    }
+
+    // A restaurant manager is linked to one hotel in /managers/{their uid}
+    function isManagerOf(hotelId) {
+      return request.auth != null &&
+        exists(/databases/$(database)/documents/managers/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/managers/$(request.auth.uid)).data.hotelId == hotelId;
+    }
+
+    // A restroom manager is linked to one facility in /managers/{their uid}
+    function isRestroomManagerOf(facilityId) {
+      return request.auth != null &&
+        exists(/databases/$(database)/documents/managers/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/managers/$(request.auth.uid)).data.kind == 'restroom' &&
+        get(/databases/$(database)/documents/managers/$(request.auth.uid)).data.facilityId == facilityId;
+    }
+
+    function linkedActiveBooking(uid) {
+      let active = getAfter(/databases/$(database)/documents/activeFacilityBookings/$(uid));
+      return getAfter(/databases/$(database)/documents/facilityBookings/$(active.data.bookingId));
+    }
+
+    match /foodMalls/{id} {
+      allow read: if request.auth != null;
+      allow create, delete: if isAdmin();
+      allow update: if isAdmin()
+        || (isManagerOf(id) &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'isOpen', 'servesVeg', 'servesNonVeg', 'imageBase64', 'hasRestRooms',
+              'hasEvCharging', 'roomPrice', 'roomDetails', 'roomPriceUnit', 'roomCapacity'
+            ]))
+        // A customer adds one rating: the count goes up by 1 and the sum by 1 to 5
+        || (request.auth != null
+            && request.resource.data.diff(resource.data).affectedKeys()
+                 .hasOnly(['ratingSum', 'ratingCount'])
+            && request.resource.data.ratingCount == resource.data.get('ratingCount', 0) + 1
+            && request.resource.data.ratingSum - resource.data.get('ratingSum', 0) >= 1
+            && request.resource.data.ratingSum - resource.data.get('ratingSum', 0) <= 5);
+
+      match /menu/{itemId} {
+        allow read: if request.auth != null;
+        allow create, update, delete: if isAdmin() || isManagerOf(id);
+      }
+    }
+
+    match /facilities/{id} {
+      allow read: if request.auth != null;
+      allow create: if isAdmin() &&
+        !request.resource.data.keys().hasAny(['totalRooms', 'roomsAvailable']);
+      allow delete: if isAdmin();
+      allow update: if (isAdmin() &&
+          !request.resource.data.diff(resource.data).affectedKeys()
+            .hasAny(['totalRooms', 'roomsAvailable']))
+        || (isRestroomManagerOf(id) &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'available',
+              'totalRooms',
+              'roomsAvailable',
+              'acRoomEnabled',
+              'nonAcRoomEnabled',
+              'roomCapacities',
+              'mattressAvailable',
+              'mattressPrice',
+              'pillowAvailable',
+              'pillowPrice',
+              'blanketAvailable',
+              'blanketPrice',
+              'acPriceFor2People',
+              'acPriceFor4People',
+              'acPriceFor8People',
+              'nonAcPriceFor2People',
+              'nonAcPriceFor4People',
+              'nonAcPriceFor8People',
+              'acPricePerHour',
+              'nonAcPricePerHour',
+              'hasEvCharging',
+              'evPricePerHour',
+              'dormitoryEnabled',
+              'dormitoryPrice6Hours',
+              'dormitoryPrice12Hours',
+              'photoBase64',
+              'capacity',
+              'price',
+              'priceUnit',
+              'details'
+            ]));
+      allow update: if request.auth != null &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['roomsAvailable']) &&
+        request.resource.data.roomsAvailable >= 0 &&
+        request.resource.data.roomsAvailable ==
+          ((resource.data.roomsAvailable >= 0) ? resource.data.roomsAvailable : resource.data.totalRooms) - 1 &&
+        linkedActiveBooking(request.auth.uid).data.userId == request.auth.uid &&
+        linkedActiveBooking(request.auth.uid).data.facilityId == id &&
+        linkedActiveBooking(request.auth.uid).data.roomCounted == true &&
+        linkedActiveBooking(request.auth.uid).data.status == 'accepted';
+    }
+
+    match /facilityBookings/{bookingId} {
+      allow create: if request.auth != null &&
+        request.resource.data.userId == request.auth.uid &&
+        request.resource.data.paymentStatus == 'paid' &&
+        request.resource.data.status == 'accepted' &&
+        request.resource.data.roomCounted ==
+          (request.resource.data.people > 0 || request.resource.data.dormitoryHours > 0) &&
+        get(/databases/$(database)/documents/facilities/$(request.resource.data.facilityId)).data.type == 'restroom' &&
+        getAfter(/databases/$(database)/documents/activeFacilityBookings/$(request.auth.uid)).data.bookingId == bookingId;
+      allow read: if request.auth != null && (
+        resource.data.userId == request.auth.uid || isRestroomManagerOf(resource.data.facilityId));
+      allow update: if (isRestroomManagerOf(resource.data.facilityId) &&
+          resource.data.status == 'accepted' &&
+          request.resource.data.status == 'completed' &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'endedAt']))
+        || (request.auth != null && resource.data.userId == request.auth.uid &&
+          ((request.resource.data.diff(resource.data).affectedKeys()
+              .hasOnly(['etaAt', 'userLat', 'userLng']) && resource.data.status == 'accepted')
+            || (resource.data.status == 'completed' && resource.data.rated == false &&
+              request.resource.data.rated == true &&
+              request.resource.data.rating >= 1 && request.resource.data.rating <= 5 &&
+              request.resource.data.diff(resource.data).affectedKeys()
+                .hasOnly(['rating', 'feedback', 'rated']))));
+    }
+
+    match /activeFacilityBookings/{uid} {
+      allow read: if request.auth != null && request.auth.uid == uid;
+      allow create: if request.auth != null && request.auth.uid == uid &&
+        !exists(/databases/$(database)/documents/activeFacilityBookings/$(uid)) &&
+        request.resource.data.userId == uid &&
+        getAfter(/databases/$(database)/documents/facilityBookings/$(request.resource.data.bookingId)).data.userId == uid &&
+        getAfter(/databases/$(database)/documents/facilityBookings/$(request.resource.data.bookingId)).data.facilityId == request.resource.data.facilityId;
+      allow delete: if request.auth != null && request.auth.uid == uid &&
+        getAfter(/databases/$(database)/documents/facilityBookings/$(resource.data.bookingId)).data.userId == uid &&
+        getAfter(/databases/$(database)/documents/facilityBookings/$(resource.data.bookingId)).data.status == 'completed' &&
+        getAfter(/databases/$(database)/documents/facilityBookings/$(resource.data.bookingId)).data.rated == true;
+    }
+
+    match /admins/{uid} {
+      allow get: if request.auth != null && request.auth.uid == uid;
+      allow write: if false;
+    }
+
+    // Which hotel a manager belongs to. Only admins can change it.
+    match /managers/{uid} {
+      allow get: if request.auth != null && (request.auth.uid == uid || isAdmin());
+      allow list: if isAdmin();
+      allow write: if isAdmin();
+    }
+
+    // The restaurant email and password list: admin only
+    match /managerLogins/{hotelId} {
+      allow read, write: if isAdmin();
+    }
+
+    match /usernames/{username} {
+      allow get: if true;
+      allow create: if request.auth != null
+                    && request.resource.data.uid == request.auth.uid;
+      allow update: if request.auth != null
+                    && resource.data.uid == request.auth.uid;
+    }
+
+    match /users/{uid} {
+      allow read, write: if request.auth != null && request.auth.uid == uid;
+      match /saved/{itemId} {
+        allow read, write: if request.auth != null && request.auth.uid == uid;
+      }
+    }
+
+    match /orders/{orderId} {
+      allow create: if request.auth != null
+                    && request.resource.data.userId == request.auth.uid
+                    && request.resource.data.paymentStatus == 'paid'
+                    && request.resource.data.status == 'requested';
+      allow read: if request.auth != null && (
+                      resource.data.userId == request.auth.uid
+                      || isManagerOf(resource.data.hotelId)
+                      || isAdmin());
+      allow update: if isAdmin()
+        || (isManagerOf(resource.data.hotelId)
+            && request.resource.data.diff(resource.data).affectedKeys()
+                 .hasOnly(['status', 'items']))
+        || (request.auth != null && resource.data.userId == request.auth.uid && (
+              request.resource.data.diff(resource.data).affectedKeys()
+                .hasOnly(['etaAt', 'userLat', 'userLng'])
+              || (resource.data.status in ['delivered', 'completed', 'rejected']
+                  && request.resource.data.diff(resource.data).affectedKeys()
+                       .hasOnly(['rating', 'feedback', 'rated']))
+              || (resource.data.status == 'requested'
+                  && request.resource.data.status == 'rejected'
+                  && request.resource.data.diff(resource.data).affectedKeys()
+                       .hasOnly(['status'])
+                  && request.time.toMillis() >= resource.data.createdAt + 180000)));
+    }
+  }
+}

@@ -1,0 +1,121 @@
+package com.dinenest.admin.ui.theme
+
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExtendedFloatingActionButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import com.dinenest.admin.model.FoodMall
+import com.google.firebase.firestore.FirebaseFirestore
+
+// Admin version of the user app's Home screen: same top bar and same cards,
+// plus an "Add food mall" button. Tap a card to edit it.
+@Composable
+fun MallsScreen(onAdd: () -> Unit, onEdit: (FoodMall) -> Unit) {
+    var malls by remember { mutableStateOf<List<FoodMall>>(emptyList()) }
+    var loading by remember { mutableStateOf(true) }
+    var error by remember { mutableStateOf("") }
+    var query by remember { mutableStateOf("") }
+    var showNotifications by remember { mutableStateOf(false) }
+
+    DisposableEffect(Unit) {
+        val registration = FirebaseFirestore.getInstance()
+            .collection("foodMalls")
+            .addSnapshotListener { snapshot, e ->
+                loading = false
+                if (e != null) {
+                    error = e.message ?: "Something went wrong"
+                    return@addSnapshotListener
+                }
+                error = ""
+                malls = snapshot?.toObjects(FoodMall::class.java) ?: emptyList()
+            }
+        onDispose { registration.remove() }
+    }
+
+    val text = query.trim()
+    val visible = if (text.isEmpty()) {
+        malls
+    } else {
+        malls.filter {
+            it.name.contains(text, ignoreCase = true) ||
+                    it.address.contains(text, ignoreCase = true)
+        }
+    }
+
+    Scaffold(
+        topBar = {
+            AppTopBar(
+                query = query,
+                onQueryChange = { query = it },
+                onNotificationClick = { showNotifications = true }
+            )
+        },
+        floatingActionButton = {
+            ExtendedFloatingActionButton(
+                onClick = onAdd,
+                icon = { Icon(Icons.Filled.Add, contentDescription = null) },
+                text = { Text("Add food mall") }
+            )
+        }
+    ) { padding ->
+        Box(modifier = Modifier.padding(padding).fillMaxSize()) {
+            when {
+                loading -> CircularProgressIndicator(Modifier.align(Alignment.Center))
+                error.isNotEmpty() -> Text(error, Modifier.padding(16.dp))
+                malls.isEmpty() -> Text(
+                    "No food malls yet. Tap \"Add food mall\" to create one.",
+                    modifier = Modifier.align(Alignment.Center).padding(24.dp),
+                    textAlign = TextAlign.Center
+                )
+                visible.isEmpty() -> Text(
+                    "No food malls match \"$text\"",
+                    modifier = Modifier.align(Alignment.Center).padding(24.dp),
+                    textAlign = TextAlign.Center
+                )
+                else -> LazyColumn(
+                    contentPadding = PaddingValues(
+                        start = 16.dp, top = 16.dp, end = 16.dp, bottom = 96.dp
+                    ),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    items(visible, key = { it.id }) { mall ->
+                        MallCard(mall, onClick = { onEdit(mall) })
+                    }
+                }
+            }
+        }
+    }
+
+    if (showNotifications) {
+        AlertDialog(
+            onDismissRequest = { showNotifications = false },
+            title = { Text("Notifications") },
+            text = { Text("You have no new notifications.") },
+            confirmButton = {
+                TextButton(onClick = { showNotifications = false }) { Text("OK") }
+            }
+        )
+    }
+}
